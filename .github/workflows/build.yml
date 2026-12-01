@@ -1,0 +1,86 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Generate Android folder
+        run: |
+          if [ ! -d android ]; then
+            flutter create --project-name mychat --org com.rakib --platforms=android tmp_app
+            cp -r tmp_app/android android
+            rm -rf tmp_app
+          fi
+
+      - name: Add permissions
+        run: |
+          M=android/app/src/main/AndroidManifest.xml
+          for P in INTERNET POST_NOTIFICATIONS; do
+            grep -q "android.permission.$P" $M || sed -i "s#<application#<uses-permission android:name=\"android.permission.$P\"/>\n    <application#" $M
+          done
+
+      - name: Setup Firebase (google-services)
+        env:
+          GSJ: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -z "$GSJ" ]; then
+            echo "GOOGLE_SERVICES_JSON secret নেই, Firebase ধাপ বাদ দিলাম"
+            exit 0
+          fi
+          printf '%s' "$GSJ" > android/app/google-services.json
+          python3 - <<'PY'
+          import re, pathlib
+
+          def patch(candidates, pattern, line_kts, line_groovy):
+              for name in candidates:
+                  f = pathlib.Path(name)
+                  if not f.exists():
+                      continue
+                  t = f.read_text()
+                  if 'com.google.gms.google-services' in t:
+                      return
+                  line = line_kts if name.endswith('.kts') else line_groovy
+                  new, n = re.subn(pattern, lambda m: m.group(1) + line, t, count=1)
+                  if n == 0:
+                      raise SystemExit('patch করা গেল না: ' + name)
+                  f.write_text(new)
+                  return
+              raise SystemExit('gradle ফাইল পাওয়া যায়নি: ' + str(candidates))
+
+          patch(['android/settings.gradle.kts', 'android/settings.gradle'],
+                r'(id\(?\s*["\']org\.jetbrains\.kotlin\.android["\']\)?[^\n]*\n)',
+                '    id("com.google.gms.google-services") version "4.4.2" apply false\n',
+                '    id "com.google.gms.google-services" version "4.4.2" apply false\n')
+
+          patch(['android/app/build.gradle.kts', 'android/app/build.gradle'],
+                r'(id\(?\s*["\']dev\.flutter\.flutter-gradle-plugin["\']\)?[^\n]*\n)',
+                '    id("com.google.gms.google-services")\n',
+                '    id "com.google.gms.google-services"\n')
+          print('google-services প্লাগইন যোগ হয়েছে')
+          PY
+
+      - run: flutter pub get
+
+      - run: flutter build apk --release --split-per-abi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mychat-apk
+          path: build/app/outputs/flutter-apk/*-release.apk
